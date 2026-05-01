@@ -3,8 +3,9 @@ import numpy as np
 import tensorflow as tf
 # from tensorflow.keras.callbacks import *
 from tensorflow.keras.initializers import *
-from tensorflow.python.keras.layers import *
-from  tensorflow.python.keras.models import *
+from tensorflow.keras.layers import *
+from tensorflow.keras.models import *
+
 try:
     from tqdm import tqdm
     from dataloader import TokenList, pad_to_longest
@@ -16,29 +17,32 @@ except:
 
 # It's safe to use a 1-d mask for self-attention
 class ScaledDotProductAttention(Layer):
-    def __init__(self, attn_dropout=0.1):
+    def __init__(self, attn_dropout=0.1,**kwargs):
+        super().__init__(**kwargs)
         self.dropout = Dropout(attn_dropout)
 
-    def __call__(self, q, k, v, mask):  # mask_k or mask_qk
+    def call(self, q, k, v, mask):  # mask_k or mask_qk
         temper = tf.sqrt(tf.cast(tf.shape(k)[-1], dtype='float32'))
-        attn = Lambda(lambda x: K.batch_dot(x[0], x[1], axes=[2, 2]) / temper)([q, k])  # shape=(batch, q, k)
+        attn = Lambda(lambda x: tf.matmul(x[0], x[1], transpose_b=True) / temper)([q, k])  # shape=(batch, q, k)
         if mask is not None:
-            mmask = Lambda(lambda x: (-1e+9) * (1. - K.cast(x, 'float32')))(mask)
+            mmask = Lambda(lambda x: (-1e+9) * (1. - tf.cast(x, 'float32')))(mask)
             attn = Add()([attn, mmask])
         attn = Activation('softmax')(attn)
         attn = self.dropout(attn)
-        output = Lambda(lambda x: K.batch_dot(x[0], x[1]))([attn, v])
+        output = Lambda(lambda x: tf.matmul(x[0], x[1]))([attn, v])
         return output, attn
 
 
 class MultiHeadAttention(Layer):
     # mode 0 - big martixes, faster; mode 1 - more clear implementation
-    def __init__(self, n_head, d_model, dropout, mode=1):
+    def __init__(self, n_head, d_model, dropout, mode=1,**kwargs):
+        super().__init__(**kwargs)
         self.d_model=d_model
         self.mode = mode
         self.n_head = n_head
         self.d_k = self.d_v = d_k = d_v = d_model // n_head
         self.dropout = dropout
+        self.dropout_layer = tf.keras.layers.Dropout(self.dropout)
         if mode == 0:
             self.qs_layer = Dense(n_head * d_k, use_bias=False)
             self.ks_layer = Dense(n_head * d_k, use_bias=False)
@@ -54,7 +58,7 @@ class MultiHeadAttention(Layer):
         self.attention = ScaledDotProductAttention()
         self.w_o = TimeDistributed(Dense(d_model))
 
-    def __call__(self, q, k, v, mask=None):
+    def call(self, q, k, v, mask=None, training=None):
         d_k, d_v = self.d_k, self.d_v
         n_head = self.n_head
 
@@ -75,7 +79,7 @@ class MultiHeadAttention(Layer):
             vs = Lambda(reshape1)(vs)
 
             if mask is not None:
-                mask = Lambda(lambda x: K.repeat_elements(x, n_head, 0))(mask)
+                mask = Lambda(lambda x: tf.repeat(x, n_head, 0))(mask)
             head, attn = self.attention(qs, ks, vs, mask=mask)
 
             def reshape2(x):
@@ -100,7 +104,7 @@ class MultiHeadAttention(Layer):
             attn = Concatenate()(attns) if n_head > 1 else attns[0]
 
         outputs = self.w_o(head)
-        outputs = Dropout(self.dropout)(outputs)
+        outputs = self.dropout_layer(outputs, training=training)
         return outputs, attn
 
     def get_config(self):
@@ -110,7 +114,8 @@ class MultiHeadAttention(Layer):
 
 
 class PositionwiseFeedForward(Layer):
-    def __init__(self, d_hid, d_inner_hid, mode='dense',dropout=0.1):
+    def __init__(self, d_hid, d_inner_hid, mode='dense',dropout=0.1,**kwargs):
+        super().__init__(**kwargs)
         self.d_hid=d_hid
         self.d_inner_hid=d_inner_hid
         if mode=='conv':
@@ -122,34 +127,72 @@ class PositionwiseFeedForward(Layer):
         self.layer_norm = LayerNormalization(epsilon=1e-2)
         self.dropout = Dropout(dropout)
 
-    def __call__(self, x):
+    def call(self, x,training=None):
         output = self.w_1(x)
         output = self.w_2(output)
-        output = self.dropout(output)
+        output = self.dropout(output,training=training)
         output = Add()([output, x])
         return self.layer_norm(output)
 
 
 
+# class EncoderLayer(Layer):
+#     def __init__(self, d_model, d_inner_hid, n_head, mode, residual_dropout=0.1, attention_dropout=0.1,**kwargs):
+#         super().__init__(**kwargs)
+#         self.d_model=d_model
+#         self.d_inner_hid=d_inner_hid
+#         self.n_head=n_head
+#         self.mode=mode
+#         self.self_att_layer = MultiHeadAttention(n_head, d_model, dropout=attention_dropout,mode=1)
+#         self.pos_ffn_layer = PositionwiseFeedForward(d_model, d_inner_hid, mode, dropout=residual_dropout)
+#         self.norm_layer = LayerNormalization(epsilon=1e-2)
+#         super(EncoderLayer, self).__init__(**kwargs)
+
+
+#     def call(self, enc_input, mask=None):
+#         output, slf_attn = self.self_att_layer(enc_input, enc_input, enc_input, mask=mask, training = training)  # MultiHeadAttention
+#         output = self.norm_layer(Add()([enc_input, output]))  # Add & Norm
+#         output = self.pos_ffn_layer(output)   #Feed Forward + Add & Norm
+#         return output, slf_attn
 class EncoderLayer(Layer):
-    def __init__(self, d_model, d_inner_hid, n_head, mode, residual_dropout=0.1, attention_dropout=0.1,**kwargs):
-        self.d_model=d_model
-        self.d_inner_hid=d_inner_hid
-        self.n_head=n_head
-        self.mode=mode
-        self.self_att_layer = MultiHeadAttention(n_head, d_model, dropout=attention_dropout,mode=1)
-        self.pos_ffn_layer = PositionwiseFeedForward(d_model, d_inner_hid, mode, dropout=residual_dropout)
+    def __init__(self, d_model, d_inner_hid, n_head, mode,
+                 residual_dropout=0.1, attention_dropout=0.1, **kwargs):
+        super().__init__(**kwargs)
+        self.d_model = d_model
+        self.d_inner_hid = d_inner_hid
+        self.n_head = n_head
+        self.mode = mode
+
+        self.self_att_layer = MultiHeadAttention(
+            n_head, d_model,
+            dropout=attention_dropout,
+            mode=1
+        )
+
+        self.pos_ffn_layer = PositionwiseFeedForward(
+            d_model, d_inner_hid,
+            mode, dropout=residual_dropout
+        )
+
         self.norm_layer = LayerNormalization(epsilon=1e-2)
-        super(EncoderLayer, self).__init__(**kwargs)
 
-
-    def __call__(self, enc_input, mask=None):
-        output, slf_attn = self.self_att_layer(enc_input, enc_input, enc_input, mask=mask)  # MultiHeadAttention
-        output = self.norm_layer(Add()([enc_input, output]))  # Add & Norm
-        output = self.pos_ffn_layer(output)   #Feed Forward + Add & Norm
+    def call(self, enc_input, mask=None, training=None):
+        output, slf_attn = self.self_att_layer(
+            enc_input, enc_input, enc_input,
+            mask=mask,
+            training=training
+        )
+        output = self.norm_layer(Add()([enc_input, output]))
+        output = self.pos_ffn_layer(output,training = training)
         return output, slf_attn
 
+
     def get_config(self):
-        config = {"d_model": self.d_model,"d_inner_hid":self.d_inner_hid,"n_head":self.n_head,"dropout":self.dropout}
+        config = {
+            "d_model": self.d_model,
+            "d_inner_hid": self.d_inner_hid,
+            "n_head": self.n_head,
+            "mode": self.mode
+        }
         base_config = super(EncoderLayer, self).get_config()
         return dict(list(base_config.items()) + list(config.items()))
